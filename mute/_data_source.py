@@ -1,5 +1,5 @@
 # Source: HibiKier / zhenxun-org/zhenxun_bot_plugins (AGPL-3.0).
-# Modified on 2026-11-08; see CHANGELOG.md.
+# Modified on 2026-11-08, 2026-12-23; see CHANGELOG.md.
 
 import time
 
@@ -133,24 +133,29 @@ class MuteManage:
         if not message_data.get(user_id):
             message_data[user_id] = {
                 "time": occurred_at,
+                "last_time": occurred_at,
                 "count": 1,
                 "message": message,
             }
         else:
             previous = message_data[user_id]
-            window_expired = (
-                occurred_at < previous["time"]
-                or occurred_at - previous["time"] > group_data.time
-            )
-            if not window_expired and message == previous["message"]:
-                message_data[user_id]["count"] += 1
+            earliest = previous["time"]
+            latest = previous.get("last_time", earliest)
+            new_earliest = min(earliest, occurred_at)
+            new_latest = max(latest, occurred_at)
+            within_window = new_latest - new_earliest <= group_data.time
+            if within_window and message == previous["message"]:
+                previous["time"] = new_earliest
+                previous["last_time"] = new_latest
+                previous["count"] += 1
             else:
-                message_data[user_id]["time"] = occurred_at
-                message_data[user_id]["count"] = 1
-            message_data[user_id]["message"] = message
+                previous["time"] = occurred_at
+                previous["last_time"] = occurred_at
+                previous["count"] = 1
+            previous["message"] = message
             if (
-                message_data[user_id]["count"] > group_data.count
-                and occurred_at - message_data[user_id]["time"] <= group_data.time
+                previous["count"] > group_data.count
+                and previous["last_time"] - previous["time"] <= group_data.time
             ):
                 return group_data.duration
         return 0

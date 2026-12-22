@@ -1,10 +1,12 @@
 # Source: HibiKier / zhenxun-org/zhenxun_bot_plugins (AGPL-3.0).
-# Modified on 2026-11-08; see CHANGELOG.md.
+# Modified on 2026-11-08, 2026-12-05, 2026-12-23; see CHANGELOG.md.
 
 import time
+import weakref
 
 from nonebot import on_message, require
 from nonebot.adapters import Bot, Event
+from nonebot.message import event_preprocessor
 from nonebot.plugin import PluginMetadata
 from nonebot_plugin_alconna import UniMsg
 from nonebot_plugin_session import EventSession
@@ -35,10 +37,61 @@ __plugin_meta__ = PluginMetadata(
     ).dict(),
 )
 
-_matcher = on_message(priority=1, block=False)
+def _should_check_mute(event: Event) -> bool:
+    group_id = getattr(event, "group_id", None)
+    if group_id is not None:
+        return mute_manage.get_group_data(str(group_id)).duration > 0
+    return getattr(event, "message_type", None) != "private"
+
+
+_matcher = on_message(rule=_should_check_mute, priority=1, block=False)
 
 _flmt = FreqLimiter(30)
 _penalty_store: MutePenaltyStore | None = None
+_MAX_TRACKED_EVENTS = 4096
+_EVENT_RECEIVED_TIMES: dict[int, tuple[float, weakref.finalize | None, object]] = {}
+
+
+def _record_event_received_at(event: Event, received_at: float) -> None:
+    """在事件入站阶段记录真实接收时间，避免 passive_db 排队延迟被误判为断线补发。"""
+    event_key = id(event)
+    if event_key in _EVENT_RECEIVED_TIMES:
+        return
+    if len(_EVENT_RECEIVED_TIMES) >= _MAX_TRACKED_EVENTS:
+        oldest_key = next(iter(_EVENT_RECEIVED_TIMES))
+        oldest_entry = _EVENT_RECEIVED_TIMES.pop(oldest_key, None)
+        if oldest_entry is not None and oldest_entry[1] is not None:
+            oldest_entry[1].detach()
+    token = object()
+
+    def _cleanup(key: int, expected: object) -> None:
+        current = _EVENT_RECEIVED_TIMES.get(key)
+        if current is not None and current[2] is expected:
+            _EVENT_RECEIVED_TIMES.pop(key, None)
+
+    try:
+        finalizer: weakref.finalize | None = weakref.finalize(
+            event, _cleanup, event_key, token
+        )
+    except TypeError:
+        finalizer = None
+    _EVENT_RECEIVED_TIMES[event_key] = (received_at, finalizer, token)
+
+
+def _consume_event_received_at(event: Event) -> float:
+    entry = _EVENT_RECEIVED_TIMES.pop(id(event), None)
+    if entry is not None:
+        received_at, finalizer, _ = entry
+        if finalizer is not None:
+            finalizer.detach()
+        return received_at
+    return time.time()
+
+
+@event_preprocessor
+async def _record_message_received_time(event: Event):
+    if event.get_type() == "message":
+        _record_event_received_at(event, time.time())
 
 
 def _get_penalty_store() -> MutePenaltyStore:
@@ -130,7 +183,7 @@ def _build_mute_message(event: Event, message: UniMsg) -> str:
 
 @_matcher.handle()
 async def _(bot: Bot, event: Event, session: EventSession, message: UniMsg):
-    received_time = time.time()
+    received_time = _consume_event_received_at(event)
     group_id = session.id2
     if not session.id1 or not group_id:
         return
